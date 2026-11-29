@@ -33,19 +33,39 @@ class MainActivity : Activity() {
         super.onCreate(savedInstanceState)
         createNotificationChannel()
 
-        when (intent?.action) {
-            Intent.ACTION_SEND -> {
-                (intent.getParcelableExtra<Uri>(Intent.EXTRA_STREAM))?.let { uri ->
-                    promptAndSave(uri)
-                }
-            }
-            Intent.ACTION_SEND_MULTIPLE -> {
-                intent.getParcelableArrayListExtra<Uri>(Intent.EXTRA_STREAM)?.forEach { uri ->
-                    promptAndSave(uri)
-                }
-            }
-            else -> finish()
+        val uris = collectUris(intent)
+        if (uris.isEmpty()) {
+            finish()
+            return
         }
+        processQueue(ArrayDeque(uris))
+    }
+
+    @Suppress("DEPRECATION")
+    private fun collectUris(intent: Intent?): List<Uri> {
+        val result = LinkedHashSet<Uri>()
+        when (intent?.action) {
+            Intent.ACTION_SEND ->
+                intent.getParcelableExtra<Uri>(Intent.EXTRA_STREAM)?.let { result.add(it) }
+            Intent.ACTION_SEND_MULTIPLE ->
+                intent.getParcelableArrayListExtra<Uri>(Intent.EXTRA_STREAM)?.let { result.addAll(it) }
+            Intent.ACTION_VIEW -> intent.data?.let { result.add(it) }
+        }
+        // Some senders (and "Open with" for multiple files) only supply ClipData.
+        intent?.clipData?.let { clip ->
+            for (i in 0 until clip.itemCount) clip.getItemAt(i).uri?.let { result.add(it) }
+        }
+        return result.toList()
+    }
+
+    /** Prompts for one file at a time; moves to the next after Save/Cancel. */
+    private fun processQueue(queue: ArrayDeque<Uri>) {
+        val next = queue.removeFirstOrNull()
+        if (next == null) {
+            finish()
+            return
+        }
+        promptAndSave(next, queue.size) { processQueue(queue) }
     }
 
     private fun createNotificationChannel() {
@@ -62,7 +82,7 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun promptAndSave(sourceUri: Uri) {
+    private fun promptAndSave(sourceUri: Uri, remaining: Int, onDone: () -> Unit) {
         val defaultName = getFileName(sourceUri) ?: "shared_file"
 
         val layout = LinearLayout(this).apply {
@@ -82,7 +102,7 @@ class MainActivity : Activity() {
         layout.addView(input)
 
         AlertDialog.Builder(this)
-            .setTitle("Save to Downloads")
+            .setTitle(if (remaining > 0) "Save to Downloads ($remaining more)" else "Save to Downloads")
             .setMessage("Edit filename if needed:")
             .setView(layout)
             .setPositiveButton("Save") { _, _ ->
@@ -92,9 +112,9 @@ class MainActivity : Activity() {
                 if (savedUri != null) {
                     showSavedNotification(finalName, savedUri)
                 }
-                finish()
+                onDone()
             }
-            .setNegativeButton("Cancel") { _, _ -> finish() }
+            .setNegativeButton("Skip") { _, _ -> onDone() }
             .setOnCancelListener { finish() }
             .show()
     }
