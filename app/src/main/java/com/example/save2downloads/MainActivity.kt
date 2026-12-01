@@ -6,13 +6,15 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.ContentValues
-import android.content.Context
+import android.Manifest
 import android.content.ComponentName
+import android.content.Context
 import android.content.Intent
 import android.database.Cursor
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.content.pm.PackageManager
 import android.os.Environment
 import android.provider.MediaStore
 import android.provider.OpenableColumns
@@ -24,13 +26,21 @@ import androidx.core.app.NotificationCompat
 import androidx.core.content.FileProvider
 import java.io.File
 import java.io.FileOutputStream
+import java.util.concurrent.Executors
 
 class MainActivity : Activity() {
 
     companion object {
         const val CHANNEL_ID = "save2downloads"
         private const val STATE_PENDING = "pending_uris"
+        private const val STATE_AWAIT_PERMS = "await_perms"
+        private const val REQ_PERMS = 1
     }
+
+    // File copies run off the main thread so large files can't ANR the UI.
+    private val worker = Executors.newSingleThreadExecutor()
+    private var progress: AlertDialog? = null
+    private var awaitingPerms = false
 
     private val queue = ArrayDeque<Uri>()
     private var currentUri: Uri? = null
@@ -50,6 +60,43 @@ class MainActivity : Activity() {
             return
         }
         queue.addAll(uris)
+
+        if (savedInstanceState?.getBoolean(STATE_AWAIT_PERMS) == true) {
+            // Recreated while the permission prompt was up: the result is
+            // redelivered to onRequestPermissionsResult.
+            awaitingPerms = true
+            return
+        }
+        val missing = missingPermissions()
+        if (missing.isEmpty()) {
+            processQueue()
+        } else {
+            awaitingPerms = true
+            requestPermissions(missing.toTypedArray(), REQ_PERMS)
+        }
+    }
+
+    /** Runtime permissions this device needs (none below API 23: granted at install). */
+    private fun missingPermissions(): List<String> {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return emptyList()
+        val needed = ArrayList<String>()
+        if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.P) needed.add(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) needed.add(Manifest.permission.POST_NOTIFICATIONS)
+        return needed.filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
+    }
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode != REQ_PERMS) return
+        awaitingPerms = false
+        // Storage is required to save on old Android; notifications are optional.
+        val storageDenied = Build.VERSION.SDK_INT <= Build.VERSION_CODES.P &&
+            checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED
+        if (storageDenied) {
+            Toast.makeText(this, "Storage permission is needed to save files", Toast.LENGTH_LONG).show()
+            finish()
+            return
+        }
         processQueue()
     }
 
@@ -59,12 +106,16 @@ class MainActivity : Activity() {
         currentUri?.let { pending.add(it) }
         pending.addAll(queue)
         outState.putParcelableArrayList(STATE_PENDING, pending)
+        outState.putBoolean(STATE_AWAIT_PERMS, awaitingPerms)
     }
 
     override fun onDestroy() {
         dialog?.setOnCancelListener(null)
         dialog?.dismiss()
         dialog = null
+        progress?.dismiss()
+        progress = null
+        worker.shutdown() // lets an in-flight copy finish
         super.onDestroy()
     }
 
@@ -135,14 +186,28 @@ class MainActivity : Activity() {
             .setView(layout)
             .setPositiveButton("Save") { _, _ ->
                 val chosenName = input.text.toString().trim().ifEmpty { defaultName }
-                val finalName = resolveUniqueName(chosenName)
-                val savedUri = saveFile(sourceUri, finalName)
-                if (savedUri != null) {
-                    showSavedNotification(finalName, savedUri)
-                } else {
-                    Toast.makeText(this, "Could not save $finalName", Toast.LENGTH_LONG).show()
+                // The copy is in flight: don't re-prompt this file if we get recreated.
+                currentUri = null
+                progress = AlertDialog.Builder(this)
+                    .setMessage("Saving $chosenName…")
+                    .setCancelable(false)
+                    .show()
+                worker.execute {
+                    val finalName = resolveUniqueName(chosenName)
+                    val savedUri = saveFile(sourceUri, finalName)
+                    runOnUiThread {
+                        progress?.dismiss()
+                        progress = null
+                        if (savedUri != null) {
+                            showSavedNotification(finalName, savedUri)
+                        } else {
+                            Toast.makeText(this, "Could not save $finalName", Toast.LENGTH_LONG).show()
+                        }
+                        // If we were destroyed meanwhile, the remaining queue was
+                        // saved with the instance state and is resumed there.
+                        if (!isFinishing && !isDestroyed) onDone()
+                    }
                 }
-                onDone()
             }
             .setNegativeButton("Skip") { _, _ -> onDone() }
             // Back / tap outside skips just this file rather than dropping the whole batch.
