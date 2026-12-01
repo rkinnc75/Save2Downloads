@@ -162,7 +162,7 @@ class MainActivity : Activity() {
     }
 
     private fun promptAndSave(sourceUri: Uri, remaining: Int, onDone: () -> Unit) {
-        val defaultName = getFileName(sourceUri) ?: "shared_file"
+        val defaultName = sanitizeFileName(getFileName(sourceUri) ?: "").ifEmpty { "shared_file" }
 
         val layout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -185,7 +185,7 @@ class MainActivity : Activity() {
             .setMessage("Edit filename if needed:")
             .setView(layout)
             .setPositiveButton("Save") { _, _ ->
-                val chosenName = input.text.toString().trim().ifEmpty { defaultName }
+                val chosenName = sanitizeFileName(input.text.toString()).ifEmpty { defaultName }.ifEmpty { "shared_file" }
                 // The copy is in flight: don't re-prompt this file if we get recreated.
                 currentUri = null
                 progress = AlertDialog.Builder(this)
@@ -193,8 +193,14 @@ class MainActivity : Activity() {
                     .setCancelable(false)
                     .show()
                 worker.execute {
-                    val finalName = resolveUniqueName(chosenName)
-                    val savedUri = saveFile(sourceUri, finalName)
+                    // Below Android 10 we pick a free name ourselves. On 10+ we can't see
+                    // files other apps put in Downloads, so MediaStore picks it and
+                    // saveFile reports the name it actually stored.
+                    val wantedName = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) chosenName
+                        else resolveUniqueName(chosenName)
+                    val saved = saveFile(sourceUri, wantedName)
+                    val savedUri = saved?.first
+                    val finalName = saved?.second ?: wantedName
                     runOnUiThread {
                         progress?.dismiss()
                         progress = null
@@ -217,6 +223,18 @@ class MainActivity : Activity() {
         }
         dialog = builder.show()
     }
+
+    /** Drops any directory part ("../x", "a/b") and control characters from a file name. */
+    private fun sanitizeFileName(raw: String): String {
+        val leaf = raw.substringAfterLast('/').substringAfterLast('\\')
+        val clean = leaf.filter { !it.isISOControl() }.trim()
+        return if (clean == "." || clean == "..") "" else clean
+    }
+
+    private fun queryDisplayName(uri: Uri): String? = try {
+        contentResolver.query(uri, arrayOf(MediaStore.MediaColumns.DISPLAY_NAME), null, null, null)
+            ?.use { if (it.moveToFirst()) it.getString(0) else null }
+    } catch (e: Exception) { null }
 
     private fun resolveUniqueName(desiredName: String): String {
         if (!fileExistsInDownloads(desiredName)) return desiredName
@@ -245,7 +263,7 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun saveFile(sourceUri: Uri, fileName: String): Uri? {
+    private fun saveFile(sourceUri: Uri, fileName: String): Pair<Uri, String>? {
         var pendingUri: Uri? = null
         return try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -269,7 +287,7 @@ class MainActivity : Activity() {
                         put(MediaStore.Downloads.IS_PENDING, 0)
                     }, null, null)
                 }
-                destUri
+                destUri?.let { it to (queryDisplayName(it) ?: fileName) }
             } else {
                 val destFile = File(
                     Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
@@ -278,7 +296,7 @@ class MainActivity : Activity() {
                 contentResolver.openInputStream(sourceUri)?.use { input ->
                     FileOutputStream(destFile).use { output -> input.copyTo(output) }
                 }
-                FileProvider.getUriForFile(this, "$packageName.fileprovider", destFile)
+                FileProvider.getUriForFile(this, "$packageName.fileprovider", destFile) to fileName
             }
         } catch (e: Exception) {
             pendingUri?.let { try { contentResolver.delete(it, null, null) } catch (ignored: Exception) {} }
