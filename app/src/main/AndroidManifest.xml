@@ -17,7 +17,6 @@
             android:name=".MainActivity"
             android:exported="true"
             android:excludeFromRecents="true"
-            android:noHistory="true"
             android:taskAffinity="">
 
             <intent-filter>

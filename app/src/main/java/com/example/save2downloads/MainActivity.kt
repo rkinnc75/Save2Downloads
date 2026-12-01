@@ -7,6 +7,7 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.ContentValues
 import android.content.Context
+import android.content.ComponentName
 import android.content.Intent
 import android.database.Cursor
 import android.net.Uri
@@ -16,6 +17,7 @@ import android.os.Environment
 import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.text.InputType
+import android.widget.Toast
 import android.widget.EditText
 import android.widget.LinearLayout
 import androidx.core.app.NotificationCompat
@@ -27,18 +29,43 @@ class MainActivity : Activity() {
 
     companion object {
         const val CHANNEL_ID = "save2downloads"
+        private const val STATE_PENDING = "pending_uris"
     }
+
+    private val queue = ArrayDeque<Uri>()
+    private var currentUri: Uri? = null
+    private var dialog: AlertDialog? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         createNotificationChannel()
 
-        val uris = collectUris(intent)
+        // After recreation (e.g. rotation) resume with what was still unsaved
+        // instead of re-reading the original intent and prompting from scratch.
+        @Suppress("DEPRECATION")
+        val restored = savedInstanceState?.getParcelableArrayList<Uri>(STATE_PENDING)
+        val uris = restored ?: collectUris(intent)
         if (uris.isEmpty()) {
             finish()
             return
         }
-        processQueue(ArrayDeque(uris))
+        queue.addAll(uris)
+        processQueue()
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        val pending = ArrayList<Uri>()
+        currentUri?.let { pending.add(it) }
+        pending.addAll(queue)
+        outState.putParcelableArrayList(STATE_PENDING, pending)
+    }
+
+    override fun onDestroy() {
+        dialog?.setOnCancelListener(null)
+        dialog?.dismiss()
+        dialog = null
+        super.onDestroy()
     }
 
     @Suppress("DEPRECATION")
@@ -48,7 +75,7 @@ class MainActivity : Activity() {
             Intent.ACTION_SEND ->
                 intent.getParcelableExtra<Uri>(Intent.EXTRA_STREAM)?.let { result.add(it) }
             Intent.ACTION_SEND_MULTIPLE ->
-                intent.getParcelableArrayListExtra<Uri>(Intent.EXTRA_STREAM)?.let { result.addAll(it) }
+                intent.getParcelableArrayListExtra<Uri>(Intent.EXTRA_STREAM)?.let { result.addAll(it.filterIsInstance<Uri>()) }
             Intent.ACTION_VIEW -> intent.data?.let { result.add(it) }
         }
         // Some senders (and "Open with" for multiple files) only supply ClipData.
@@ -59,13 +86,14 @@ class MainActivity : Activity() {
     }
 
     /** Prompts for one file at a time; moves to the next after Save/Cancel. */
-    private fun processQueue(queue: ArrayDeque<Uri>) {
+    private fun processQueue() {
         val next = queue.removeFirstOrNull()
+        currentUri = next
         if (next == null) {
             finish()
             return
         }
-        promptAndSave(next, queue.size) { processQueue(queue) }
+        promptAndSave(next, queue.size) { processQueue() }
     }
 
     private fun createNotificationChannel() {
@@ -101,7 +129,7 @@ class MainActivity : Activity() {
         }
         layout.addView(input)
 
-        AlertDialog.Builder(this)
+        val builder = AlertDialog.Builder(this)
             .setTitle(if (remaining > 0) "Save to Downloads ($remaining more)" else "Save to Downloads")
             .setMessage("Edit filename if needed:")
             .setView(layout)
@@ -111,12 +139,18 @@ class MainActivity : Activity() {
                 val savedUri = saveFile(sourceUri, finalName)
                 if (savedUri != null) {
                     showSavedNotification(finalName, savedUri)
+                } else {
+                    Toast.makeText(this, "Could not save $finalName", Toast.LENGTH_LONG).show()
                 }
                 onDone()
             }
             .setNegativeButton("Skip") { _, _ -> onDone() }
-            .setOnCancelListener { finish() }
-            .show()
+            // Back / tap outside skips just this file rather than dropping the whole batch.
+            .setOnCancelListener { onDone() }
+        if (remaining > 0) {
+            builder.setNeutralButton("Stop") { _, _ -> finish() }
+        }
+        dialog = builder.show()
     }
 
     private fun resolveUniqueName(desiredName: String): String {
@@ -147,6 +181,7 @@ class MainActivity : Activity() {
     }
 
     private fun saveFile(sourceUri: Uri, fileName: String): Uri? {
+        var pendingUri: Uri? = null
         return try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 val values = ContentValues().apply {
@@ -156,11 +191,14 @@ class MainActivity : Activity() {
                     put(MediaStore.Downloads.IS_PENDING, 1)
                 }
                 val destUri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                pendingUri = destUri
                 destUri?.let { uri ->
-                    contentResolver.openInputStream(sourceUri)?.use { input ->
-                        contentResolver.openOutputStream(uri)?.use { output ->
-                            input.copyTo(output)
-                        }
+                    val input = contentResolver.openInputStream(sourceUri)
+                        ?: throw java.io.IOException("Cannot open source")
+                    input.use {
+                        val output = contentResolver.openOutputStream(uri)
+                            ?: throw java.io.IOException("Cannot open destination")
+                        output.use { out -> it.copyTo(out) }
                     }
                     contentResolver.update(uri, ContentValues().apply {
                         put(MediaStore.Downloads.IS_PENDING, 0)
@@ -177,12 +215,26 @@ class MainActivity : Activity() {
                 }
                 FileProvider.getUriForFile(this, "$packageName.fileprovider", destFile)
             }
-        } catch (e: Exception) { null }
+        } catch (e: Exception) {
+            pendingUri?.let { try { contentResolver.delete(it, null, null) } catch (ignored: Exception) {} }
+            null
+        }
     }
 
     private fun showSavedNotification(fileName: String, fileUri: Uri) {
-        val intent = Intent(Intent.ACTION_VIEW, fileUri).apply {
+        val viewIntent = Intent(Intent.ACTION_VIEW, fileUri).apply {
+            flags = Intent.FLAG_GRANT_READ_URI_PERMISSION
+        }
+        // This app also handles VIEW, so exclude ourselves from the chooser to
+        // avoid re-saving the file we just saved.
+        val intent = Intent.createChooser(viewIntent, null).apply {
             flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                putExtra(
+                    Intent.EXTRA_EXCLUDE_COMPONENTS,
+                    arrayOf(ComponentName(this@MainActivity, MainActivity::class.java))
+                )
+            }
         }
         val pendingIntent = PendingIntent.getActivity(
             this, 0, intent,
@@ -215,6 +267,8 @@ class MainActivity : Activity() {
                         val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
                         if (idx >= 0) cursor.getString(idx) else null
                     } else null
+                } catch (e: Exception) {
+                    null
                 } finally { cursor?.close() }
             }
             "file" -> uri.lastPathSegment
